@@ -1329,6 +1329,20 @@ printf("[ustore] Opening tmp file: %s\n", tmp_name);
 		File outf = _filesystem.open(tmp_name, File::ModeWrite);
 		if (!outf) { clear_journal(); return false; }
 
+		// LittleFS and other embedded filesystems refuse to unlink an open file.
+		// Release the long-lived append handles before source segments and the
+		// persistent index are replaced during compaction.
+		flush_buffer();
+		if (active_file) {
+			active_file.close();
+			active_file.clear();
+		}
+		if (index_file) {
+			index_file.flush();
+			index_file.close();
+			index_file.clear();
+		}
+
 		// --- Phase 2 + 3 fused: stream live offsets one segment at a time ---
 		// For each segment s:
 		//   1. Walk _index to collect live offsets in segment s into a single
@@ -1434,6 +1448,8 @@ printf("[ustore] Closing tmp file: %s\n", tmp_name);
 				printf("[ustore] Compact aborted: storage full, all segments preserved\n");
 				_filesystem.remove(tmp_name);
 				clear_journal();
+				open_index_for_append();
+				open_segment(current_segment);
 			} else {
 				// Some source segments were already deleted; compact.tmp holds their records.
 				// Leave compact.tmp and the journal in place. recover_if_needed() on the
@@ -1452,6 +1468,8 @@ printf("[ustore] Closing tmp file: %s\n", tmp_name);
 		clear_journal();
 
 		_dead_since_compact = 0;
+		current_segment = 1;  // seg0 contains compacted data
+		open_segment(current_segment);
 
 		return true;
 	}

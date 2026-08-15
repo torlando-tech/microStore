@@ -33,6 +33,8 @@ struct RamFile {
 static RamFile g_files[16];
 static char    g_names[16][64];
 static int     g_nfiles = 0;
+static int     g_open_handles[16];
+static int     g_remove_open_failures = 0;
 
 static int find_file(const char* name) {
     for (int i = 0; i < g_nfiles; i++)
@@ -57,7 +59,11 @@ public:
 protected:
     virtual const char* name()  const override { return g_names[_idx]; }
     virtual size_t      size()  const override { return g_files[_idx].data.size(); }
-    virtual void close() override { g_files[_idx].open = false; _closed = true; }
+    virtual void close() override {
+        if (!_closed && g_open_handles[_idx] > 0) g_open_handles[_idx]--;
+        g_files[_idx].open = g_open_handles[_idx] > 0;
+        _closed = true;
+    }
     virtual int read() override {
         RamFile& f = g_files[_idx];
         if (f.pos >= f.data.size()) return EOF;
@@ -128,6 +134,7 @@ protected:
             g_files[idx].pos = 0; g_files[idx].open = true;
             g_files[idx].write_mode = false; g_files[idx].append_mode = false;
         }
+        g_open_handles[idx]++;
         (void)create;
         return microStore::File(new RamFileImpl(idx));
     }
@@ -135,6 +142,10 @@ protected:
     virtual bool remove(const char* path) override {
         int idx = find_file(path);
         if (idx < 0) return false;
+        if (g_open_handles[idx] > 0) {
+            g_remove_open_failures++;
+            return false;
+        }
         // Tombstone: clear data and mark name empty so the slot can be reused.
         // Do NOT shift other entries — that would invalidate stored _idx values in
         // any open RamFileImpl objects.
@@ -173,9 +184,11 @@ static void reset_ram_fs() {
     for (int i = 0; i < 16; i++) {
         g_files[i].data.clear(); g_files[i].pos = 0;
         g_files[i].open = false; g_files[i].write_mode = false; g_files[i].append_mode = false;
+        g_open_handles[i] = 0;
         g_names[i][0] = '\0';
     }
     g_nfiles = 0;
+    g_remove_open_failures = 0;
 }
 static microStore::FileSystem make_ram_fs() { return microStore::FileSystem{new RamFileSystemImpl()}; }
 
@@ -637,7 +650,7 @@ void test_file_store_ttl_exists_expires() {
 void test_file_store_compact_basic() {
     reset_ram_fs();
 
-    uint32_t now = microStore::time();
+    uint32_t now = microStore::time() - 2;
     {
         microStore::FileStore writer;
         auto fs = make_ram_fs();
@@ -667,6 +680,28 @@ void test_file_store_compact_basic() {
     TEST_ASSERT_TRUE(reader.get("a", buf, &sz));
     TEST_ASSERT_EQUAL(2u, sz);
     TEST_ASSERT_EQUAL(0, memcmp(buf, "v3", 2));
+}
+
+// LittleFS refuses to unlink a file while any handle still references it.
+// compact() must release its long-lived append handles before replacing source
+// segments, then reopen the store so subsequent puts remain durable.
+void test_file_store_compact_closes_active_handles_before_unlink() {
+    reset_ram_fs();
+
+    microStore::FileStore store;
+    auto fs = make_ram_fs();
+    TEST_ASSERT_TRUE(store.init(fs, "/p"));
+    TEST_ASSERT_TRUE(store.put("a", "one", 0, 1));
+    TEST_ASSERT_TRUE(store.put("b", "two", 0, 2));
+
+    TEST_ASSERT_TRUE(store.compact());
+    TEST_ASSERT_EQUAL_INT(0, g_remove_open_failures);
+
+    TEST_ASSERT_TRUE(store.put("c", "three", 0, 3));
+    uint8_t buf[16]; uint16_t sz = sizeof(buf);
+    TEST_ASSERT_TRUE(store.get("c", buf, &sz));
+    TEST_ASSERT_EQUAL_UINT16(5, sz);
+    TEST_ASSERT_EQUAL_MEMORY("three", buf, 5);
 }
 
 /* ===========================================================================
@@ -717,7 +752,7 @@ void test_legacy_prefix_unchanged() {
 void test_dir_prefix_reload_index() {
     reset_ram_fs();
 
-    uint32_t now = microStore::time();
+    uint32_t now = microStore::time() - 1;
     {
         microStore::FileStore writer;
         auto fs = make_ram_fs();
@@ -742,7 +777,7 @@ void test_dir_prefix_reload_index() {
 void test_dir_prefix_compact() {
     reset_ram_fs();
 
-    uint32_t now = microStore::time();
+    uint32_t now = microStore::time() - 2;
     {
         microStore::FileStore writer;
         auto fs = make_ram_fs();
@@ -800,6 +835,7 @@ int runUnityTests(void) {
     // Additional edge-case tests
     RUN_TEST(test_file_store_ttl_exists_expires);
     RUN_TEST(test_file_store_compact_basic);
+    RUN_TEST(test_file_store_compact_closes_active_handles_before_unlink);
     // Directory-mode prefix
     RUN_TEST(test_dir_prefix_segment_and_index_names);
     RUN_TEST(test_legacy_prefix_unchanged);
